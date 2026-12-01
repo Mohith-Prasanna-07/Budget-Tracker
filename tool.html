@@ -647,6 +647,7 @@ function defaultState() {
     daily: [],
     dailyMonths: {},
     dailyDeleted: [],
+    customCats: [],                                                       // categories you add yourself: [{ id:'c_pets', label:'Pets', bucket:'wants' }]
   };
   st.dailyBudgets = { ...st.budgets };                                   // the Daily tracker has its own limits, starting from the budget
   return st;
@@ -664,9 +665,12 @@ function migrate(s) {
   if (!s.dailyBudgets || typeof s.dailyBudgets !== 'object') s.dailyBudgets = { ...s.budgets };
   if (!s.dailyMonths || typeof s.dailyMonths !== 'object') s.dailyMonths = {};
   if (!Array.isArray(s.dailyDeleted)) s.dailyDeleted = [];
+  const seenCat = new Set();
+  s.customCats = (Array.isArray(s.customCats) ? s.customCats : []).map(cleanCat).filter(c => c && !seenCat.has(c.id) && seenCat.add(c.id));
   const legacy = s.txns.filter(t => t.daily);                                  // an earlier version stored daily entries as transactions: move them out
   if (legacy.length) { for (const t of legacy) s.daily.push({ id: uid(), date: t.date, amount: Math.abs(t.amount), cat: t.cat === 'split' ? 'other' : t.cat, note: t.note || '' });
     s.txns = s.txns.filter(t => !t.daily); s.sources = s.sources.filter(x => x.id !== 'daily'); }
+  syncCats(s);
   return s;
 }
 function bucketOf(state, catId) { return state.buckets[catId] || (CAT_MAP[catId] && CAT_MAP[catId].bucket) || 'wants'; }
@@ -1017,7 +1021,7 @@ function delDaily(state, id, now = Date.now()) {
  *   Only the daily log travels (never statements, budgets or settings).
  * ------------------------------------------------------------------ */
 function dailyPayload(state, device) {
-  return { type: 'bt-daily-sync', v: 1, device: device || 'laptop', exported: new Date().toISOString(), entries: state.daily, deleted: state.dailyDeleted || [] };
+  return { type: 'bt-daily-sync', v: 1, device: device || 'laptop', exported: new Date().toISOString(), entries: state.daily, deleted: state.dailyDeleted || [], customCats: state.customCats || [] };
 }
 function cleanEntry(e) {                                                    // the file is untrusted input: accept only well-formed entries
   if (!e || typeof e !== 'object') return null;
@@ -1029,6 +1033,11 @@ function cleanEntry(e) {                                                    // t
 function mergeDaily(state, payload) {
   if (!payload || payload.type !== 'bt-daily-sync' || !Array.isArray(payload.entries)) return null;
   if (!Array.isArray(state.dailyDeleted)) state.dailyDeleted = [];
+  if (!Array.isArray(state.customCats)) state.customCats = [];
+  for (const raw of Array.isArray(payload.customCats) ? payload.customCats : []) {       // the other device's own categories (validated like everything else)
+    const c = cleanCat(raw); if (c && !state.customCats.some(x => x.id === c.id) && !CATS.some(x => !x.custom && x.id === c.id)) state.customCats.push(c);
+  }
+  syncCats(state);
   const res = { added: 0, updated: 0, removed: 0, skipped: 0 }, gone = new Map(state.dailyDeleted.map(d => [d.id, d.u]));
   for (const d of Array.isArray(payload.deleted) ? payload.deleted : []) {                 // deletions first
     if (!d || !/^[A-Za-z0-9]{3,40}$/.test(String(d.id)) || !(Number(d.u) >= 0)) continue;
@@ -1046,6 +1055,54 @@ function mergeDaily(state, payload) {
   }
   state.daily.sort((a, b) => b.date.localeCompare(a.date));
   return res;
+}
+
+/* ------------------------------------------------------------------ *
+ * 13. YOUR OWN CATEGORIES
+ *   Stored in state.customCats and registered into the same lists the built-in categories use (CATS, SPEND_CATS,
+ *   CAT_MAP), so every page, budget, rule and chart treats them exactly like built-in ones. A custom category's id is
+ *   'c_' + its name squashed to letters/digits, so the same name made on phone and laptop is the same category.
+ * ------------------------------------------------------------------ */
+const catSlug = s => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, 20);
+const cleanCatLabel = s => String(s == null ? '' : s).replace(/[\u0000-\u001f<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, 30);
+function cleanCat(c) {                                                       // untrusted input (backups, sync files): accept only well-formed categories
+  if (!c || typeof c !== 'object') return null;
+  const id = String(c.id || ''), label = cleanCatLabel(c.label);
+  if (!/^c_[a-z0-9]{1,20}$/.test(id) || !label) return null;
+  return { id, label, bucket: c.bucket === 'needs' ? 'needs' : 'wants' };
+}
+function syncCats(state) {                                                   // make the shared lists match this state (add missing, drop stale, refresh names)
+  const want = (state && state.customCats) || [];
+  for (let i = CATS.length - 1; i >= 0; i--) if (CATS[i].custom && !want.some(c => c.id === CATS[i].id)) {
+    const id = CATS[i].id, k = SPEND_CATS.findIndex(c => c.id === id); if (k >= 0) SPEND_CATS.splice(k, 1); delete CAT_MAP[id]; CATS.splice(i, 1);
+  }
+  for (const c of want) {
+    const o = CAT_MAP[c.id];
+    if (!o) { const n = { id: c.id, label: c.label, kind: 'spend', bucket: c.bucket, custom: true }, at = CATS.findIndex(x => x.kind !== 'spend'); CATS.splice(at < 0 ? CATS.length : at, 0, n); SPEND_CATS.push(n); CAT_MAP[c.id] = n; }
+    else if (o.custom) { o.label = c.label; o.bucket = c.bucket; }
+  }
+}
+function addCustomCat(state, label, bucket) {                                // returns { id, existed } or null if the name is unusable
+  label = cleanCatLabel(label); if (!label) return null;
+  const same = CATS.find(c => !c.custom && (c.label.toLowerCase() === label.toLowerCase() || c.id === catSlug(label)));
+  if (same) return { id: same.id, existed: true };                         // "Groceries" already exists: just use it
+  const id = 'c_' + (catSlug(label) || 'x' + uid().slice(0, 4));
+  if (!Array.isArray(state.customCats)) state.customCats = [];
+  const ex = state.customCats.find(c => c.id === id);
+  if (ex) { syncCats(state); return { id, existed: true }; }
+  state.customCats.push({ id, label, bucket: bucket === 'needs' ? 'needs' : 'wants' }); syncCats(state);
+  return { id, existed: false };
+}
+function deleteCustomCat(state, id, now = Date.now()) {                      // nothing is lost: everything in it moves to "Other / unsorted"
+  if (!(state.customCats || []).some(c => c.id === id)) return false;
+  for (const t of state.txns) if (t.cat === id) t.cat = 'other';
+  for (const e of state.daily || []) if (e.cat === id) { e.cat = 'other'; e.u = now; }
+  state.rules = (state.rules || []).filter(r => r.cat !== id);
+  for (const o of [state.budgets, state.dailyBudgets, state.buckets]) if (o) delete o[id];
+  for (const m of Object.values(state.dailyMonths || {})) if (m.limits) delete m.limits[id];
+  if (state.whatif) state.whatif.cuts = (state.whatif.cuts || []).filter(c => c.cat !== id);
+  state.customCats = state.customCats.filter(c => c.id !== id); syncCats(state);
+  return true;
 }
 // ==== END CORE ====
 
@@ -1174,7 +1231,7 @@ const kpi = (label, val, sub, cls = '') => `<div class="card kpi"><div class="la
 /* ---------------- views ---------------- */
 const MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 const monthName = m => MONTH_NAMES[+m.slice(5, 7) - 1] + ' ' + m.slice(0, 4);
-const SORT_CATS = CATS.filter(c => c.id !== 'split' && c.id !== 'other');
+const sortCats = () => CATS.filter(c => c.id !== 'split' && c.id !== 'other');            // a function, so categories you add appear straight away
 
 /* ---- PART 2 · MONTH PACE: built ONLY from your imported bank statements (the Daily log is never used here) ---- */
 function viewNow() {
@@ -1239,7 +1296,7 @@ function viewSort() {
         return `<tr><td><input type="checkbox" data-k="${esc(t.key)}" ${on ? 'checked' : ''}></td><td class="small">${t.date}</td><td class="small" title="${esc(t.desc)}">${esc(t.desc.slice(0, 52))}</td><td class="num small">${fmt2(t.amount)}</td></tr>`; }).join('')}</tbody></table></div>
       ${varied ? '<p class="small warn" style="margin:0 0 8px">The amounts differ a lot, so this merchant may be used for different things. Tick only the ones that belong together (the similar-sized ones are pre-ticked).</p>' : ''}
       ${sug.length ? `<div class="small muted">Suggested</div><div class="chips">${sug.map(c => chip(CAT_MAP[c], true)).join('')}</div>` : ''}
-      <div class="small muted">Pick a category for the ticked charges</div><div class="chips">${SORT_CATS.filter(c => !sug.includes(c.id)).map(c => chip(c, false)).join('')}</div>
+      <div class="small muted">Pick a category for the ticked charges</div><div class="chips">${sortCats().filter(c => !sug.includes(c.id)).map(c => chip(c, false)).join('')}<button class="chip" data-act="newCat" data-ctx="sort">＋ New category</button></div>
       <div class="row small" style="margin-top:6px"><label><input type="checkbox" id="sortRemember" checked> Remember for future statements — keyword:</label><input type="text" id="sortKw" value="${esc(cur.key)}" style="min-width:190px"></div>
       <div class="row" style="margin-top:10px"><button class="btn" data-act="sortSkip">Skip for now</button>${ui.undo ? '<button class="btn" data-act="sortUndo">↶ Undo last</button>' : ''}</div></div>`;
   }
@@ -1253,12 +1310,12 @@ function viewCashTag() {
   return `<div class="card" style="margin-top:14px"><h2>Cash — what was it for?</h2>
     <p class="small muted" style="margin-top:0">Cash is invisible spending. You've withdrawn <b>${fmt(total)}</b>; <b>${fmt(explained)}</b> (${pct(total ? explained / total : 0)}) is explained. Tell me what each withdrawal paid for and it moves into that category, so your budget shows where the cash really went.</p>
     ${bar(explained, total || 1, false)}
-    ${todo.length ? `<div class="tablewrap" style="margin-top:10px"><table><tbody>${todo.slice(0, 12).map(t => `<tr><td class="small">${t.date}</td><td class="num"><b>${fmt2(-t.amount)}</b></td><td><div class="chips" style="margin:0"><select data-chg="cashcat" data-key="${esc(t.key)}" title="What was this cash for?"><option value="">Choose a category…</option>${SORT_CATS.map(c => `<option value="${c.id}">${esc(c.label)}</option>`).join('')}</select><button class="chip" data-act="splitTxn" data-key="${esc(t.key)}">Split…</button><button class="chip" data-act="cashKeep" data-key="${esc(t.key)}">Keep as cash</button></div></td></tr>`).join('')}</tbody></table></div>${todo.length > 12 ? `<p class="small muted">${todo.length - 12} more after these.</p>` : ''}`
+    ${todo.length ? `<div class="tablewrap" style="margin-top:10px"><table><tbody>${todo.slice(0, 12).map(t => `<tr><td class="small">${t.date}</td><td class="num"><b>${fmt2(-t.amount)}</b></td><td><div class="chips" style="margin:0"><select data-chg="cashcat" data-key="${esc(t.key)}" title="What was this cash for?"><option value="">Choose a category…</option>${sortCats().map(c => `<option value="${c.id}">${esc(c.label)}</option>`).join('')}</select><button class="chip" data-act="splitTxn" data-key="${esc(t.key)}">Split…</button><button class="chip" data-act="cashKeep" data-key="${esc(t.key)}">Keep as cash</button></div></td></tr>`).join('')}</tbody></table></div>${todo.length > 12 ? `<p class="small muted">${todo.length - 12} more after these.</p>` : ''}`
       : '<p class="good" style="margin-bottom:0">All cash withdrawals are explained ✓</p>'}</div>`;
 }
 function splitDialog(key) {
   const t = S.txns.find(x => x.key === key); if (!t) return;
-  const opts = sel => SORT_CATS.map(c => `<option value="${c.id}" ${c.id === sel ? 'selected' : ''}>${esc(c.label)}</option>`).join('');
+  const opts = sel => sortCats().map(c => `<option value="${c.id}" ${c.id === sel ? 'selected' : ''}>${esc(c.label)}</option>`).join('');
   ui.splitKey = key;
   openDlg(`<h3>Split this transaction</h3><p class="small muted">${esc(t.desc.slice(0, 80))} · <b>${fmt2(t.amount)}</b>${t.date ? ' · ' + t.date : ''}</p>
     ${[['rent', 1], ['groceries', 2], ['dining', 3]].map(([c, i]) => `<div class="row" style="margin-bottom:6px"><select id="spC${i}">${opts(c)}</select> $<input type="number" id="spA${i}" step="0.01" min="0" placeholder="amount" style="width:110px"></div>`).join('')}
@@ -1309,7 +1366,7 @@ function viewToday() {
   <div class="card" style="margin-top:14px"><h2>Log an expense</h2>
     <div id="dailyForm" class="row" style="align-items:flex-end">
       <div class="field"><label>Amount ($)</label><input type="number" id="dlAmt" step="0.01" min="0" inputmode="decimal" placeholder="0.00" style="width:120px"></div>
-      <div class="field"><label>Category</label><select id="dlCat">${spendCats.map(c => `<option value="${c.id}" ${c.id === d.cat ? 'selected' : ''}>${esc(c.label)}</option>`).join('')}</select></div>
+      <div class="field"><label>Category <a href="#" data-act="newCat" data-ctx="daily">＋ new</a></label><select id="dlCat">${spendCats.map(c => `<option value="${c.id}" ${c.id === d.cat ? 'selected' : ''}>${esc(c.label)}</option>`).join('')}</select></div>
       <div class="field" style="flex:1;min-width:170px"><label>Note (optional)</label><input type="text" id="dlNote" placeholder="e.g. farmers market, auto ride" style="width:100%"></div>
       <div class="field"><label>Date</label><input type="date" id="dlDate" value="${esc(d.date || today)}"></div>
       <button class="btn primary" data-act="dailyAdd">Add</button></div>
@@ -1730,6 +1787,12 @@ function viewSettings() {
     <table><thead><tr><th>Name</th><th class="num">Amount</th><th class="num">Every N mo</th><th class="num">≈ / mo</th><th></th></tr></thead><tbody>${s.fixed.map((x, i) => `<tr><td><input type="text" data-bind="settings.fixed.${i}.name" value="${esc(x.name)}"></td><td class="num">${numIn(`settings.fixed.${i}.amount`, x.amount, 'style="width:90px"')}</td><td class="num">${numIn(`settings.fixed.${i}.every`, x.every, 'style="width:60px"')}</td><td class="num">${fmt(x.amount / (x.every || 1))}</td><td><button class="btn sm danger" data-act="rmFixed" data-i="${i}">✕</button></td></tr>`).join('')}</tbody>
     <tfoot><tr><th>Total</th><th></th><th></th><th class="num">${fmt(sum(s.fixed.map(x => x.amount / (x.every || 1))))}</th><th></th></tr></tfoot></table>
     <button class="btn sm" data-act="addFixed" style="margin-top:8px">+ Add fixed cost</button></div></div>
+  <div class="card" style="margin-top:14px"><h2>Your categories</h2>
+    <p class="small muted" style="margin-top:0">Categories you have added yourself. Rename them, change their type, or delete them (their items move to "Other / unsorted"). Add new ones from the Daily tracker form or the Sort &amp; tag page.</p>
+    ${S.customCats.length ? `<table><tbody>${S.customCats.map((c, i) => `<tr><td><input type="text" maxlength="30" data-bind="customCats.${i}.label" value="${esc(c.label)}" style="width:100%"></td>
+      <td><select data-bind="customCats.${i}.bucket"><option value="wants" ${c.bucket === 'wants' ? 'selected' : ''}>Nice-to-have</option><option value="needs" ${c.bucket === 'needs' ? 'selected' : ''}>Must-have</option></select></td>
+      <td><button class="btn sm danger" data-act="catDel" data-i="${i}">Delete</button></td></tr>`).join('')}</tbody></table>` : '<p class="muted">None yet.</p>'}
+    <button class="btn" data-act="newCat" data-ctx="settings" style="margin-top:8px">＋ Add a category</button></div>
   <div class="card" style="margin-top:14px"><h2>Data &amp; backups</h2><div class="row">
     ${FS_OK ? `<span class="pill ${ui.fs.status === 'ready' ? 'good' : ui.fs.handle ? 'warn' : ''}">${ui.fs.status === 'ready' ? 'Autosaving to ' + esc(ui.fs.name) : ui.fs.handle ? 'Backup file paused' : 'No backup file chosen'}</span><button class="btn" data-act="${ui.fs.status === 'needs-permission' ? 'fsReconnect' : 'fsConnect'}">${ui.fs.status === 'needs-permission' ? 'Resume autosave' : ui.fs.handle ? 'Choose a different backup file' : 'Choose backup file (autosave)'}</button>` : '<span class="small muted">This browser cannot autosave to a file (use Chrome or Edge for that). Export a backup now and then.</span>'}
     <button class="btn" data-act="export">Export JSON backup</button><button class="btn" data-act="importJson">Import JSON backup…</button><input type="file" id="jsonFile" accept=".json,application/json" hidden>
@@ -1764,6 +1827,15 @@ function renderSim() {
   box.innerHTML = `<table><tbody>${list.slice(0, 80).map(x => { const near = Math.abs(Math.abs(x.amount) - a) <= a * .15 && x.cat !== newCat;
     return `<tr><td><input type="checkbox" data-sim="${esc(x.key)}" ${near ? 'checked' : ''}></td><td class="small">${x.date}</td><td class="small" title="${esc(x.desc)}">${esc(x.desc.slice(0, 44))}</td><td class="num small">${fmt2(x.amount)}</td><td class="small muted">${esc(CAT_MAP[x.cat] ? CAT_MAP[x.cat].label : x.cat)}${x.manual ? ' ✎' : ''}</td></tr>`; }).join('')}</tbody></table>${list.length > 80 ? `<p class="small muted">${list.length - 80} more not shown.</p>` : ''}`;
 }
+function newCatDialog(ctx) {
+  ui.catCtx = ctx;
+  openDlg(`<h3>Add your own category</h3>
+    <div class="field"><label>Name</label><input type="text" id="ncName" maxlength="30" placeholder="e.g. Pets, Hobbies, Childcare" style="width:100%"></div>
+    <div class="field" style="margin-top:10px"><label>Type (only affects the must-have / nice-to-have picture)</label><select id="ncType"><option value="wants">Nice-to-have (hobbies, pets…)</option><option value="needs">Must-have (childcare, medicine…)</option></select></div>
+    <p class="small muted">It becomes available everywhere — Daily tracker, Sort &amp; tag, Budget and Transactions. You can rename or delete it in Settings.</p>
+    <div class="row end"><button class="btn" data-act="dlgCancel">Cancel</button><button class="btn primary" data-act="catAdd">Add category</button></div>`);
+  setTimeout(() => { const i = $('#ncName'); if (i) i.focus(); }, 30);
+}
 function addTxnDialog() {
   openDlg(`<h3>Add a transaction</h3><div class="grid" style="gap:10px">
     <div class="row"><div class="field"><label>Date</label><input type="date" id="atDate" value="${todayISO()}"></div><div class="field"><label>Type</label><select id="atType"><option value="out">Expense</option><option value="in">Income / refund</option></select></div><div class="field"><label>Amount ($)</label><input type="number" step="0.01" id="atAmt"></div></div>
@@ -1783,7 +1855,7 @@ const ACT = {
   theme: () => cycleTheme(),
   loadSample: () => { sampleState(S, todayISO()); save(); ui.tab = 'dashboard'; render(); toast('Sample data loaded (fake). Remove it any time in Settings.'); },
   clearSample: () => { S.sources = S.sources.filter(s => !s.sample); S.txns = S.txns.filter(t => !t.sample); save(); render(); toast('Sample data removed.'); },
-  wipe: () => { if (confirm('Delete ALL transactions, rules, goals and settings from this browser? Export a backup first if unsure.')) { S = defaultState(); save(); render(); } },
+  wipe: () => { if (confirm('Delete ALL transactions, rules, goals and settings from this browser? Export a backup first if unsure.')) { S = defaultState(); syncCats(S); save(); render(); } },
   fsConnect: async () => {
     try {
       const h = await window.showSaveFilePicker({ suggestedName: 'my-budget-data.json', types: [{ description: 'Budget data', accept: { 'application/json': ['.json'] } }] });
@@ -1856,6 +1928,19 @@ const ACT = {
   part: el => { const p = el.dataset.v; if (ui.part === p) return; ui.part = p; ui.tab = ui.lastTab[p] || (p === 'daily' ? 'today' : 'dashboard'); try { localStorage.setItem('bt-part', p); } catch (e) {} render(); window.scrollTo(0, 0); },
   openMonth: el => { ui.dtMonth = el.dataset.v === nowISO().slice(0, 7) ? '' : el.dataset.v; ui.tab = 'today'; render(); window.scrollTo(0, 0); },
   cmpPick: el => { ui.cmpMonth = el.dataset.v; render(); },
+  newCat: el => newCatDialog(el.dataset.ctx),
+  catAdd: () => {
+    const name = ($('#ncName').value || '').trim(); if (!name) { toast('Type a name for the category.'); return; }
+    const r = addCustomCat(S, name, $('#ncType').value); if (!r) { toast('Please use a name with letters or numbers.'); return; }
+    const ctx = ui.catCtx; save();
+    if (ctx === 'sort') ACT.sortApply({ dataset: { v: r.id } });                     // sorts the ticked charges into it straight away
+    else { if (ctx === 'daily') ui.daily.cat = r.id; toast(r.existed ? `"${CAT_MAP[r.id].label}" already exists — selected it.` : `Added category "${CAT_MAP[r.id].label}".`); }
+    closeDlg(); render();
+  },
+  catDel: el => {
+    const c = S.customCats[+el.dataset.i]; if (!c) return;
+    if (confirm(`Delete the category "${c.label}"? Everything in it moves to "Other / unsorted" and its limits are removed.`)) { deleteCustomCat(S, c.id); save(); render(); toast('Category deleted.'); }
+  },
   dailyDel: el => { delDaily(S, el.dataset.id); save(); render(); },
   syncExport: () => { download('daily-log-' + nowISO() + '.json', JSON.stringify(dailyPayload(S, 'laptop'))); toast('Exported ' + S.daily.length + ' entries. Open this file on your phone page (or merge it back here) to sync.'); },
   syncPaste: () => { const t = ($('#syncText').value || '').trim(); if (!t) { toast('Paste the copied text first.'); return; } applySync(t); },
@@ -1961,7 +2046,9 @@ document.addEventListener('change', e => {
     if (el.type === 'checkbox') v = el.checked; else if (t === 'names') v = el.value.split(',').map(x => x.trim()).filter(Boolean);
     else if (t === 'optnum') v = el.value === '' ? null : parseFloat(el.value);
     else if (el.type === 'number') v = parseFloat(el.value) || 0; else v = el.value;
+    if (el.dataset.bind.startsWith('customCats.') && el.dataset.bind.endsWith('.label')) v = cleanCatLabel(v) || 'Category';
     setPath(S, el.dataset.bind, v);
+    if (el.dataset.bind.startsWith('customCats.')) syncCats(S);
     const rulesChanged = el.dataset.bind.startsWith('rules.');
     const g = el.dataset.bind.match(/^goals\.(\d+)\.target$/); if (g) S.goals[+g[1]].auto = false;
     if (rulesChanged) applyRulesNow('Rule updated. ');
@@ -1976,7 +2063,7 @@ document.addEventListener('input', e => {
 });
 document.addEventListener('dragover', e => { if (e.target.closest && e.target.closest('#dropzone')) e.preventDefault(); });
 document.addEventListener('drop', e => { if (e.target.closest && e.target.closest('#dropzone')) { e.preventDefault(); handleFiles(e.dataTransfer.files); } });
-document.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.closest && e.target.closest('#dailyForm') && e.target.tagName !== 'BUTTON') { e.preventDefault(); ACT.dailyAdd(); } });
+document.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.id === 'ncName') { e.preventDefault(); ACT.catAdd(); return; } if (e.key === 'Enter' && e.target.closest && e.target.closest('#dailyForm') && e.target.tagName !== 'BUTTON') { e.preventDefault(); ACT.dailyAdd(); } });
 $('#themeBtn').addEventListener('click', cycleTheme);
 
 /* ---------------- render ---------------- */

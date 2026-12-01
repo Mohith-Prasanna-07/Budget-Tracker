@@ -583,6 +583,7 @@ function defaultState() {
     daily: [],
     dailyMonths: {},
     dailyDeleted: [],
+    customCats: [],                                                       // categories you add yourself: [{ id:'c_pets', label:'Pets', bucket:'wants' }]
   };
   st.dailyBudgets = { ...st.budgets };                                   // the Daily tracker has its own limits, starting from the budget
   return st;
@@ -600,9 +601,12 @@ function migrate(s) {
   if (!s.dailyBudgets || typeof s.dailyBudgets !== 'object') s.dailyBudgets = { ...s.budgets };
   if (!s.dailyMonths || typeof s.dailyMonths !== 'object') s.dailyMonths = {};
   if (!Array.isArray(s.dailyDeleted)) s.dailyDeleted = [];
+  const seenCat = new Set();
+  s.customCats = (Array.isArray(s.customCats) ? s.customCats : []).map(cleanCat).filter(c => c && !seenCat.has(c.id) && seenCat.add(c.id));
   const legacy = s.txns.filter(t => t.daily);                                  // an earlier version stored daily entries as transactions: move them out
   if (legacy.length) { for (const t of legacy) s.daily.push({ id: uid(), date: t.date, amount: Math.abs(t.amount), cat: t.cat === 'split' ? 'other' : t.cat, note: t.note || '' });
     s.txns = s.txns.filter(t => !t.daily); s.sources = s.sources.filter(x => x.id !== 'daily'); }
+  syncCats(s);
   return s;
 }
 function bucketOf(state, catId) { return state.buckets[catId] || (CAT_MAP[catId] && CAT_MAP[catId].bucket) || 'wants'; }
@@ -953,7 +957,7 @@ function delDaily(state, id, now = Date.now()) {
  *   Only the daily log travels (never statements, budgets or settings).
  * ------------------------------------------------------------------ */
 function dailyPayload(state, device) {
-  return { type: 'bt-daily-sync', v: 1, device: device || 'laptop', exported: new Date().toISOString(), entries: state.daily, deleted: state.dailyDeleted || [] };
+  return { type: 'bt-daily-sync', v: 1, device: device || 'laptop', exported: new Date().toISOString(), entries: state.daily, deleted: state.dailyDeleted || [], customCats: state.customCats || [] };
 }
 function cleanEntry(e) {                                                    // the file is untrusted input: accept only well-formed entries
   if (!e || typeof e !== 'object') return null;
@@ -965,6 +969,11 @@ function cleanEntry(e) {                                                    // t
 function mergeDaily(state, payload) {
   if (!payload || payload.type !== 'bt-daily-sync' || !Array.isArray(payload.entries)) return null;
   if (!Array.isArray(state.dailyDeleted)) state.dailyDeleted = [];
+  if (!Array.isArray(state.customCats)) state.customCats = [];
+  for (const raw of Array.isArray(payload.customCats) ? payload.customCats : []) {       // the other device's own categories (validated like everything else)
+    const c = cleanCat(raw); if (c && !state.customCats.some(x => x.id === c.id) && !CATS.some(x => !x.custom && x.id === c.id)) state.customCats.push(c);
+  }
+  syncCats(state);
   const res = { added: 0, updated: 0, removed: 0, skipped: 0 }, gone = new Map(state.dailyDeleted.map(d => [d.id, d.u]));
   for (const d of Array.isArray(payload.deleted) ? payload.deleted : []) {                 // deletions first
     if (!d || !/^[A-Za-z0-9]{3,40}$/.test(String(d.id)) || !(Number(d.u) >= 0)) continue;
@@ -982,6 +991,54 @@ function mergeDaily(state, payload) {
   }
   state.daily.sort((a, b) => b.date.localeCompare(a.date));
   return res;
+}
+
+/* ------------------------------------------------------------------ *
+ * 13. YOUR OWN CATEGORIES
+ *   Stored in state.customCats and registered into the same lists the built-in categories use (CATS, SPEND_CATS,
+ *   CAT_MAP), so every page, budget, rule and chart treats them exactly like built-in ones. A custom category's id is
+ *   'c_' + its name squashed to letters/digits, so the same name made on phone and laptop is the same category.
+ * ------------------------------------------------------------------ */
+const catSlug = s => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, 20);
+const cleanCatLabel = s => String(s == null ? '' : s).replace(/[\u0000-\u001f<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, 30);
+function cleanCat(c) {                                                       // untrusted input (backups, sync files): accept only well-formed categories
+  if (!c || typeof c !== 'object') return null;
+  const id = String(c.id || ''), label = cleanCatLabel(c.label);
+  if (!/^c_[a-z0-9]{1,20}$/.test(id) || !label) return null;
+  return { id, label, bucket: c.bucket === 'needs' ? 'needs' : 'wants' };
+}
+function syncCats(state) {                                                   // make the shared lists match this state (add missing, drop stale, refresh names)
+  const want = (state && state.customCats) || [];
+  for (let i = CATS.length - 1; i >= 0; i--) if (CATS[i].custom && !want.some(c => c.id === CATS[i].id)) {
+    const id = CATS[i].id, k = SPEND_CATS.findIndex(c => c.id === id); if (k >= 0) SPEND_CATS.splice(k, 1); delete CAT_MAP[id]; CATS.splice(i, 1);
+  }
+  for (const c of want) {
+    const o = CAT_MAP[c.id];
+    if (!o) { const n = { id: c.id, label: c.label, kind: 'spend', bucket: c.bucket, custom: true }, at = CATS.findIndex(x => x.kind !== 'spend'); CATS.splice(at < 0 ? CATS.length : at, 0, n); SPEND_CATS.push(n); CAT_MAP[c.id] = n; }
+    else if (o.custom) { o.label = c.label; o.bucket = c.bucket; }
+  }
+}
+function addCustomCat(state, label, bucket) {                                // returns { id, existed } or null if the name is unusable
+  label = cleanCatLabel(label); if (!label) return null;
+  const same = CATS.find(c => !c.custom && (c.label.toLowerCase() === label.toLowerCase() || c.id === catSlug(label)));
+  if (same) return { id: same.id, existed: true };                         // "Groceries" already exists: just use it
+  const id = 'c_' + (catSlug(label) || 'x' + uid().slice(0, 4));
+  if (!Array.isArray(state.customCats)) state.customCats = [];
+  const ex = state.customCats.find(c => c.id === id);
+  if (ex) { syncCats(state); return { id, existed: true }; }
+  state.customCats.push({ id, label, bucket: bucket === 'needs' ? 'needs' : 'wants' }); syncCats(state);
+  return { id, existed: false };
+}
+function deleteCustomCat(state, id, now = Date.now()) {                      // nothing is lost: everything in it moves to "Other / unsorted"
+  if (!(state.customCats || []).some(c => c.id === id)) return false;
+  for (const t of state.txns) if (t.cat === id) t.cat = 'other';
+  for (const e of state.daily || []) if (e.cat === id) { e.cat = 'other'; e.u = now; }
+  state.rules = (state.rules || []).filter(r => r.cat !== id);
+  for (const o of [state.budgets, state.dailyBudgets, state.buckets]) if (o) delete o[id];
+  for (const m of Object.values(state.dailyMonths || {})) if (m.limits) delete m.limits[id];
+  if (state.whatif) state.whatif.cuts = (state.whatif.cuts || []).filter(c => c.cat !== id);
+  state.customCats = state.customCats.filter(c => c.id !== id); syncCats(state);
+  return true;
 }
 // ==== END CORE ====
 
@@ -1019,11 +1076,13 @@ const bar = (value, target, over, marks = []) => `<div class="bar"><i class="${o
 const dayName = (date, today) => date === today ? 'Today' : date === addDays(today, -1) ? 'Yesterday' : new Date(date + 'T00:00:00').toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
 
 function render() {
+  const draft = { amt: $('#amt') ? $('#amt').value : '', note: $('#note') ? $('#note').value : '' };      // keep what you were typing if the page redraws
   const today = nowISO(); if (ensureSnapshots(P, today)) save();
   const cur = today.slice(0, 7), month = ui.month || cur, v = dailyMonthView(P, month, today), months = dailyMonthsList(P, today), cat = ui.cat || P.phoneLastCat || 'groceries';
   $('#mon').textContent = monthName(cur);
   const ORDER = ['groceries', 'dining', 'delivery', 'gas', 'shopping', 'travel', 'subscriptions', 'cash', 'gifts', 'medical', 'salon', 'laundry', 'game', 'donation', 'phone', 'utilities', 'car', 'insurance', 'rent', 'other'];   // everyday things first
-  const chips = [...SPEND_CATS].sort((a, b) => ORDER.indexOf(a.id) - ORDER.indexOf(b.id)).map(c => `<button class="chip ${c.id === cat ? 'on' : ''}" data-a="pick" data-v="${c.id}">${esc(c.label)}</button>`).join('');
+  const pos = id => { const i = ORDER.indexOf(id); return i < 0 ? 999 : i; };       // your own categories go after the built-in ones
+  const chips = [...SPEND_CATS].sort((a, b) => pos(a.id) - pos(b.id)).map(c => `<button class="chip ${c.id === cat ? 'on' : ''}" data-a="pick" data-v="${c.id}">${esc(c.label)}</button>`).join('');
   const hero = v.closed ? `You logged <b>${fmt2(v.total)}</b> in ${monthName(month)}.${v.vLimit > 0 ? ` You ${v.remaining >= 0 ? `stayed <b class="good">${fmt(v.remaining)} under</b>` : `went <b class="bad">${fmt(-v.remaining)} over</b>`} your everyday limits.` : ''}`
     : v.vLimit <= 0 ? `<b style="font-size:26px">${fmt2(v.total)}</b> logged this month. Set limits below to see what is left.`
     : v.remaining >= 0 ? `<b class="good" style="font-size:30px">${fmt(v.remaining)}</b> left for everyday spending${v.left > 0 ? ` · about <b>${fmt(v.perDay)} a day</b> for ${v.left} more day${v.left === 1 ? '' : 's'}` : ''}`
@@ -1046,7 +1105,8 @@ function render() {
     <div class="kpis" style="margin-top:12px"><div class="kpi"><div class="l">${v.isCur ? 'Today' : 'Entries'}</div><div class="v">${v.isCur ? fmt2(v.today) : v.entries.length}</div></div><div class="kpi"><div class="l">${monthName(month).split(' ')[0]} total</div><div class="v">${fmt2(v.total)}</div></div></div></div>
   <div class="card" id="addcard"><h2>Log an expense</h2>
     <input id="amt" class="amt" type="text" inputmode="decimal" autocomplete="off" placeholder="0.00" aria-label="Amount">
-    <div class="chips">${chips}</div>
+    <div class="chips">${chips}<button class="chip" data-a="newcat" style="border-style:dashed">＋ New</button></div>
+    ${ui.newCat ? `<div class="card" style="background:var(--surface2);margin:0 0 12px"><input id="ncName" type="text" maxlength="30" placeholder="New category name" autocomplete="off"><select id="ncType" style="margin-top:8px"><option value="wants">Nice-to-have</option><option value="needs">Must-have</option></select><div class="row" style="margin-top:8px"><button class="btn" data-a="ncadd" style="flex:1">Add category</button><button class="btn" data-a="nccancel">Cancel</button></div></div>` : ''}
     <input id="note" type="text" placeholder="Note (optional)" autocomplete="off" style="margin-bottom:10px">
     <div class="row" style="margin-bottom:12px"><a href="#" data-a="date" class="small">${ui.showDate ? 'Use today' : 'Not today? Change the date'}</a><input id="date" type="date" value="${today}" ${ui.showDate ? '' : 'hidden'} style="flex:1"></div>
     <button class="btn primary" data-a="add">Add expense</button></div>
@@ -1061,6 +1121,7 @@ function render() {
   <details class="card"><summary>Monthly limits</summary><p class="small muted">Your own limits for this phone page (leave empty for none). They are separate from the laptop's and are not synced.</p>
     ${SPEND_CATS.map(c => `<div class="limrow"><span>${esc(c.label)}</span><input type="number" inputmode="decimal" min="0" step="any" data-lim="${c.id}" value="${P.dailyBudgets[c.id] > 0 ? esc(P.dailyBudgets[c.id]) : ''}" placeholder="none" ${v.isCur ? '' : 'disabled'}></div>`).join('')}</details>
   <p class="small muted" style="text-align:center">Entries are saved on this device only. Clearing the browser's data erases them, so send them to the laptop now and then.</p>`;
+  if (draft.amt && $('#amt')) $('#amt').value = draft.amt; if (draft.note && $('#note')) $('#note').value = draft.note;
 }
 
 /* ---- actions ---- */
@@ -1068,9 +1129,15 @@ function parseAmt(t) { t = String(t || '').trim().replace(/[$\s]/g, ''); if (/^\
 function addEntry() {
   const amt = parseAmt($('#amt').value); if (!(amt > 0)) { toast('Type an amount first.'); $('#amt').focus(); return; }
   const today = nowISO(), date = ($('#date') && !$('#date').hidden && $('#date').value) || today, cat = ui.cat || P.phoneLastCat || 'groceries', note = $('#note').value.trim();
+  $('#amt').value = ''; $('#note').value = '';
   addDaily(P, { date, amount: amt, cat, note }); P.phoneLastCat = cat; ui.showDate = false; ui.month = date.slice(0, 7) === today.slice(0, 7) ? '' : date.slice(0, 7);
   save(); render(); try { navigator.vibrate && navigator.vibrate(15); } catch (e) {}
   toast(`Added ${fmt2(amt)} · ${CAT_MAP[cat].label}`); setTimeout(() => { const a = $('#amt'); if (a) a.focus(); }, 30);
+}
+function addCat() {
+  const name = ($('#ncName').value || '').trim(); if (!name) { toast('Type a name for the category.'); return; }
+  const r = addCustomCat(P, name, $('#ncType').value); if (!r) { toast('Please use a name with letters or numbers.'); return; }
+  ui.cat = r.id; ui.newCat = false; save(); render(); toast(r.existed ? `"${CAT_MAP[r.id].label}" already exists — selected it.` : `Added "${CAT_MAP[r.id].label}" and selected it.`);
 }
 function undoDelete() { const e = ui.undo; if (!e) return; P.daily.push(e); P.dailyDeleted = P.dailyDeleted.filter(d => d.id !== e.id); P.daily.sort((a, b) => b.date.localeCompare(a.date)); ui.undo = null; save(); render(); toast('Restored.'); }
 function delEntry(id) { const e = P.daily.find(x => x.id === id); if (!e) return; ui.undo = { ...e }; delDaily(P, id); save(); render(); toast('Deleted ' + fmt2(e.amount), undoDelete); }
@@ -1104,7 +1171,7 @@ function applyText(text) {
 document.addEventListener('click', e => {
   const a = e.target.closest('[data-a]'); if (!a) return; e.preventDefault(); const k = a.dataset.a;
   if (k === 'pick') { ui.cat = a.dataset.v; document.querySelectorAll('.chip').forEach(c => c.classList.toggle('on', c.dataset.v === ui.cat)); }   // no re-render: keeps what you typed
-  else if (k === 'savepage') savePage(); else if (k === 'add') addEntry(); else if (k === 'del') delEntry(a.dataset.id);
+  else if (k === 'savepage') savePage(); else if (k === 'newcat') { ui.newCat = true; render(); setTimeout(() => { const i = $('#ncName'); if (i) i.focus(); }, 30); } else if (k === 'nccancel') { ui.newCat = false; render(); } else if (k === 'ncadd') addCat(); else if (k === 'add') addEntry(); else if (k === 'del') delEntry(a.dataset.id);
   else if (k === 'date') { ui.showDate = !ui.showDate; const d = $('#date'); d.hidden = !ui.showDate; a.textContent = ui.showDate ? 'Use today' : 'Not today? Change the date'; if (!ui.showDate) d.value = nowISO(); }
   else if (k === 'all') { ui.showAll = true; render(); } else if (k === 'send') sendToLaptop(); else if (k === 'copy') copyText();
   else if (k === 'merge') { const t = ($('#paste').value || '').trim(); if (!t) toast('Paste the text first.'); else applyText(t); }
@@ -1115,7 +1182,7 @@ document.addEventListener('change', e => {
   else if (el.id === 'file') { const f = el.files[0]; if (f) f.text().then(applyText); el.value = ''; }
   else if (el.dataset.lim) { const v = parseFloat(el.value); P.dailyBudgets[el.dataset.lim] = v > 0 ? v : 0; save(); render(); }
 });
-document.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.target.id === 'amt' || e.target.id === 'note')) { e.preventDefault(); addEntry(); } });
+document.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.id === 'ncName') { e.preventDefault(); addCat(); } else if (e.key === 'Enter' && (e.target.id === 'amt' || e.target.id === 'note')) { e.preventDefault(); addEntry(); } });
 
 /* ---- start, and follow the calendar: a new month starts by itself on the 1st ---- */
 P = load(); render();
